@@ -131,6 +131,11 @@ class AudiobookRequest(BaseSQLModel, table=True):
             nullable=False,
         ),
     )
+    # Chaptarr backend only. Comma separated language names ("english,german")
+    # the book is wanted in, and the name of the quality profile to use.
+    # None means "let the backend decide".
+    languages: str | None = Field(default=None)
+    quality_profile: str | None = Field(default=None)
 
     audiobook: Audiobook = Relationship(back_populates="requests")  # pyright: ignore[reportAny]
     user: User = Relationship()  # pyright: ignore[reportAny]

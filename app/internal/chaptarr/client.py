@@ -5,8 +5,12 @@ from aiohttp import ClientResponse, ClientSession
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlmodel import Session
 
-from app.internal.chaptarr.config import chaptarr_config, normalize_language
-from app.internal.models import Audiobook, EventEnum
+from app.internal.chaptarr.config import (
+    ChaptarrInstance,
+    chaptarr_config,
+    normalize_language,
+)
+from app.internal.models import Audiobook, AudiobookRequest, EventEnum
 from app.internal.notifications import send_all_notifications
 from app.util.connection import USER_AGENT
 from app.util.log import logger
@@ -42,6 +46,9 @@ class ChaptarrEdition(_ChaptarrModel):
     asin: str | None = None
     asins: list[str] | None = None
     language: str | None = None
+    format: str | None = None
+    isEbook: bool | None = None
+    monitored: bool | None = None
 
 
 class ChaptarrBook(_ChaptarrModel):
@@ -68,6 +75,8 @@ class ChaptarrRootFolder(_ChaptarrModel):
 
 class _ChaptarrProfile(BaseModel):
     id: int
+    name: str | None = None
+    profileType: str | int | None = None
 
 
 _Lookup = TypeAdapter(list[ChaptarrBook])
@@ -75,16 +84,19 @@ _RootFolders = TypeAdapter(list[ChaptarrRootFolder])
 _Profiles = TypeAdapter(list[_ChaptarrProfile])
 
 
-def _headers(session: Session) -> dict[str, str]:
-    api_key = chaptarr_config.get_api_key(session)
-    assert api_key is not None
-    return {"X-Api-Key": api_key, "User-Agent": USER_AGENT}
+def _headers(instance: ChaptarrInstance) -> dict[str, str]:
+    return {"X-Api-Key": instance.api_key, "User-Agent": USER_AGENT}
 
 
-def _base_url(session: Session) -> str:
-    base_url = chaptarr_config.get_base_url(session)
-    assert base_url is not None
-    return base_url
+def _url(instance: ChaptarrInstance, path: str) -> str:
+    return posixpath.join(instance.base_url, path)
+
+
+def _main_instance(session: Session) -> ChaptarrInstance:
+    instances = chaptarr_config.get_instances(session)
+    if not instances:
+        raise ChaptarrError("Chaptarr is not configured")
+    return instances[0]
 
 
 async def _error_message(response: ClientResponse, status: int) -> str:
@@ -94,16 +106,61 @@ async def _error_message(response: ClientResponse, status: int) -> str:
     return f"status {status}"
 
 
-async def chaptarr_connected(session: Session, client_session: ClientSession) -> bool:
-    if not chaptarr_config.is_valid(session):
-        return False
-    url = posixpath.join(_base_url(session), "api/v1/system/status")
+async def _instance_connected(
+    instance: ChaptarrInstance, client_session: ClientSession
+) -> bool:
     try:
-        async with client_session.get(url, headers=_headers(session)) as response:
+        async with client_session.get(
+            _url(instance, "api/v1/system/status"), headers=_headers(instance)
+        ) as response:
             return response.ok
     except Exception as e:
         logger.debug("Chaptarr: status check failed", error=str(e))
         return False
+
+
+async def chaptarr_connected(session: Session, client_session: ClientSession) -> bool:
+    if not chaptarr_config.is_valid(session):
+        return False
+    return await _instance_connected(_main_instance(session), client_session)
+
+
+async def chaptarr_instances_connected(
+    session: Session, client_session: ClientSession
+) -> dict[str, bool]:
+    """Connection state of every configured instance, keyed by its language."""
+    return {
+        instance.language: await _instance_connected(instance, client_session)
+        for instance in chaptarr_config.get_instances(session)
+    }
+
+
+async def chaptarr_quality_profiles(
+    session: Session, client_session: ClientSession
+) -> list[str]:
+    """Names of the audiobook quality profiles, over all instances.
+
+    A profile is chosen by name, since each instance numbers its own."""
+    names: list[str] = []
+    for instance in chaptarr_config.get_instances(session):
+        try:
+            profiles = await _profiles(instance, client_session, "qualityprofile")
+        except Exception as e:
+            logger.debug("Chaptarr: failed to list quality profiles", error=str(e))
+            continue
+        for profile in profiles:
+            if (
+                _is_audiobook_profile(profile)
+                and profile.name
+                and profile.name not in names
+            ):
+                names.append(profile.name)
+    return names
+
+
+def _is_audiobook_profile(profile: _ChaptarrProfile) -> bool:
+    # Chaptarr tags profiles with "audiobook" / "ebook"; Readarr has no tag.
+    return profile.profileType in (None, "audiobook", 1)
 
 
 def _book_language(book: ChaptarrBook, asin: str) -> str | None:
@@ -120,13 +177,49 @@ def _book_language(book: ChaptarrBook, asin: str) -> str | None:
     return None
 
 
+def _is_audio_edition(edition: ChaptarrEdition) -> bool:
+    if edition.isEbook:
+        return False
+    return edition.format in (None, "audiobook")
+
+
+def _select_edition(book: ChaptarrBook, asin: str, language: str) -> bool:
+    """Marks the audiobook edition to fetch: the requested one if it is in
+    the wanted language, otherwise another edition of the work in that
+    language. Returns False if the work has no edition in that language."""
+    editions = book.editions or []
+    wanted = asin.upper()
+
+    def has_asin(edition: ChaptarrEdition) -> bool:
+        asins = {a.upper() for a in [edition.asin, *(edition.asins or [])] if a}
+        return wanted in asins
+
+    in_language = [
+        e
+        for e in editions
+        if _is_audio_edition(e)
+        and e.language
+        and normalize_language(e.language) == language
+    ]
+    if not in_language:
+        return False
+    # prefer the exact edition, then one that Audible knows (has an ASIN)
+    in_language.sort(key=lambda e: (not has_asin(e), not e.asin))
+    selected = in_language[0]
+    for edition in editions:
+        edition.monitored = edition is selected
+    return True
+
+
 async def _get_root_folder(
-    session: Session, client_session: ClientSession, language: str | None = None
+    session: Session,
+    client_session: ClientSession,
+    instance: ChaptarrInstance,
+    language: str | None = None,
 ) -> ChaptarrRootFolder:
-    url = posixpath.join(_base_url(session), "api/v1/rootfolder")
     async with client_session.get(
-        url,
-        headers=_headers(session),
+        _url(instance, "api/v1/rootfolder"),
+        headers=_headers(instance),
         params={"mediaType": "audiobook"},
     ) as response:
         if not response.ok:
@@ -156,26 +249,32 @@ async def _get_root_folder(
     return folders[0]
 
 
-async def _first_profile_id(
-    session: Session, client_session: ClientSession, path: str
-) -> int | None:
-    url = posixpath.join(_base_url(session), f"api/v1/{path}")
-    async with client_session.get(url, headers=_headers(session)) as response:
+async def _profiles(
+    instance: ChaptarrInstance, client_session: ClientSession, path: str
+) -> list[_ChaptarrProfile]:
+    async with client_session.get(
+        _url(instance, f"api/v1/{path}"), headers=_headers(instance)
+    ) as response:
         if not response.ok:
             raise ChaptarrError(
                 await _error_message(response, response.status), response.status
             )
-        profiles = _Profiles.validate_python(await response.json())
+        return _Profiles.validate_python(await response.json())
+
+
+async def _first_profile_id(
+    instance: ChaptarrInstance, client_session: ClientSession, path: str
+) -> int | None:
+    profiles = await _profiles(instance, client_session, path)
     return profiles[0].id if profiles else None
 
 
 async def _lookup_book(
-    session: Session, client_session: ClientSession, asin: str
+    instance: ChaptarrInstance, client_session: ClientSession, asin: str
 ) -> ChaptarrBook:
-    url = posixpath.join(_base_url(session), "api/v1/book/lookup")
     async with client_session.get(
-        url,
-        headers=_headers(session),
+        _url(instance, "api/v1/book/lookup"),
+        headers=_headers(instance),
         params={"term": f"az:{asin}", "mediaType": "audiobook"},
     ) as response:
         if response.status == 202:
@@ -205,21 +304,48 @@ async def _lookup_book(
 
 
 async def _add_book_by_asin(
-    session: Session, client_session: ClientSession, asin: str
+    session: Session,
+    client_session: ClientSession,
+    instance: ChaptarrInstance,
+    asin: str,
+    book: ChaptarrBook,
+    select_language: str | None = None,
+    quality_profile: str | None = None,
 ) -> None:
-    book = await _lookup_book(session, client_session, asin)
-    language = _book_language(book, asin)
-    root_folder = await _get_root_folder(session, client_session, language)
+    """Adds `book` (a lookup result of `instance`) to that instance.
 
-    quality_profile_id = (
-        root_folder.audiobookQualityProfileId
-        or await _first_profile_id(session, client_session, "qualityprofile")
-    )
+    `select_language` picks the edition in that language; it is only given
+    when the user chose languages or several instances are configured."""
+    language = select_language or _book_language(book, asin)
+    if select_language and not _select_edition(book, asin, select_language):
+        raise ChaptarrError(
+            f"Chaptarr knows no {select_language} audiobook edition of this book"
+        )
+    root_folder = await _get_root_folder(session, client_session, instance, language)
+
+    quality_profile_id: int | None = None
+    if quality_profile:
+        profiles = await _profiles(instance, client_session, "qualityprofile")
+        for profile in profiles:
+            if _is_audiobook_profile(profile) and profile.name == quality_profile:
+                quality_profile_id = profile.id
+                break
+        if quality_profile_id is None:
+            logger.warning(
+                "Chaptarr: quality profile not found, using the folder's default",
+                quality_profile=quality_profile,
+                language=instance.language,
+            )
+    if quality_profile_id is None:
+        quality_profile_id = (
+            root_folder.audiobookQualityProfileId
+            or await _first_profile_id(instance, client_session, "qualityprofile")
+        )
     if quality_profile_id is None:
         raise ChaptarrError("Chaptarr has no quality profile configured")
 
     metadata_profile_id = root_folder.audiobookMetadataProfileId or (
-        await _first_profile_id(session, client_session, "metadataprofile")
+        await _first_profile_id(instance, client_session, "metadataprofile")
     )
 
     author = book.author or ChaptarrAuthor()
@@ -235,10 +361,9 @@ async def _add_book_by_asin(
     book.audiobookMonitored = True
     book.addOptions = {**(book.addOptions or {}), "searchForNewBook": True}
 
-    url = posixpath.join(_base_url(session), "api/v1/book")
     async with client_session.post(
-        url,
-        headers=_headers(session),
+        _url(instance, "api/v1/book"),
+        headers=_headers(instance),
         params={"mediaType": "audiobook"},
         json=book.model_dump(mode="json", exclude_none=True),
     ) as response:
@@ -248,6 +373,7 @@ async def _add_book_by_asin(
                 asin=asin,
                 status=response.status,
                 language=language,
+                instance=instance.language,
                 root_folder=root_folder.path,
             )
             return
@@ -256,12 +382,84 @@ async def _add_book_by_asin(
         )
 
 
+def requested_options(book: Audiobook) -> tuple[list[str], str | None]:
+    """Languages and quality profile asked for in the requests of a book."""
+    languages: list[str] = []
+    quality_profile: str | None = None
+    requests: list[AudiobookRequest] = list(book.requests or [])
+    for request in sorted(requests, key=lambda r: r.updated_at):
+        for language in (request.languages or "").split(","):
+            if language.strip():
+                normalized = normalize_language(language)
+                if normalized not in languages:
+                    languages.append(normalized)
+        if request.quality_profile:
+            quality_profile = request.quality_profile
+    return languages, quality_profile
+
+
+async def _hand_over(
+    session: Session, client_session: ClientSession, book: Audiobook
+) -> list[str]:
+    """Adds the book to every instance it is wanted in. Returns the languages
+    that failed, as messages; raises if nothing could be added."""
+    instances = chaptarr_config.get_instances(session)
+    if not instances:
+        raise ChaptarrError("Chaptarr is not configured")
+    by_language = {i.language: i for i in instances}
+    languages, quality_profile = requested_options(book)
+    main = instances[0]
+
+    if not languages:
+        if len(instances) == 1:
+            # one server and no choice made: the server decides the edition
+            looked_up = await _lookup_book(main, client_session, book.asin)
+            await _add_book_by_asin(
+                session,
+                client_session,
+                main,
+                book.asin,
+                looked_up,
+                quality_profile=quality_profile,
+            )
+            return []
+        # several servers: the language of the requested edition decides
+        looked_up = await _lookup_book(main, client_session, book.asin)
+        detected = _book_language(looked_up, book.asin)
+        languages = [detected if detected in by_language else main.language]
+
+    failures: list[str] = []
+    added = 0
+    for language in languages:
+        instance = by_language.get(language)
+        if instance is None:
+            failures.append(f"{language}: no Chaptarr instance for this language")
+            continue
+        try:
+            looked_up = await _lookup_book(instance, client_session, book.asin)
+            await _add_book_by_asin(
+                session,
+                client_session,
+                instance,
+                book.asin,
+                looked_up,
+                select_language=language,
+                quality_profile=quality_profile,
+            )
+            added += 1
+        except ChaptarrError as e:
+            failures.append(f"{language}: {e.message}")
+    if added == 0:
+        raise ChaptarrError("; ".join(failures))
+    return failures
+
+
 async def start_chaptarr_download(
     session: Session, client_session: ClientSession, book: Audiobook
 ) -> None:
     """Hand a book request to Chaptarr, which handles search, download and import."""
     try:
-        await _add_book_by_asin(session, client_session, book.asin)
+        failures = await _hand_over(session, client_session, book)
     except Exception as exc:
         # Transport errors, bad JSON and response validation all need to reach
         # the failure notification too, not just intentional ChaptarrErrors.
@@ -279,6 +477,21 @@ async def start_chaptarr_download(
         except Exception:
             logger.error("Chaptarr: failed to send fulfillment failure notification")
         raise e from exc
+
+    if failures:
+        logger.warning(
+            "Chaptarr: book added, but not in every requested language",
+            asin=book.asin,
+            failures=failures,
+        )
+        try:
+            await send_all_notifications(
+                EventEnum.on_failed_fulfillment,
+                book.asin,
+                {"errorStatus": "chaptarr", "errorReason": "; ".join(failures)},
+            )
+        except Exception:
+            logger.error("Chaptarr: failed to send fulfillment failure notification")
 
     book.fulfilled = True
     session.add(book)

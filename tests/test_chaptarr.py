@@ -305,3 +305,144 @@ def test_language_without_folder_uses_default(
     assert response.status_code == 204
     author = as_dict(chaptarr.state["chaptarr_added"][0]["author"])
     assert author["audiobookRootFolderPath"] == "/audiobooks"
+
+
+def _two_instances(db: Session, chaptarr: mock_services.MockServer) -> None:
+    from app.internal.chaptarr.config import ChaptarrInstance
+
+    chaptarr_config.set_extra_instances(
+        db,
+        [
+            ChaptarrInstance(
+                language="de",
+                base_url=f"{chaptarr.base_url}/chaptarr-de",
+                api_key="mock-api-key",
+            )
+        ],
+    )
+    lookup = as_dict(chaptarr.state["chaptarr_lookup"][0])
+    lookup["editions"] = [
+        {"foreignEditionId": f"az:{ASIN}", "asin": ASIN, "language": "eng"},
+        {"foreignEditionId": "az:B00EBOOK", "language": "deu", "isEbook": True},
+        {"foreignEditionId": "hc:edition:7", "language": "deu", "format": "audiobook"},
+        {
+            "foreignEditionId": "az:B00GERMAN",
+            "asin": "B00GERMAN",
+            "language": "deu",
+            "format": "audiobook",
+        },
+    ]
+
+
+def _monitored(body: dict[str, object]) -> list[str]:
+    editions = body["editions"]
+    assert isinstance(editions, list)
+    return [
+        str(as_dict(e)["foreignEditionId"])  # pyright: ignore[reportUnknownArgumentType]
+        for e in editions  # pyright: ignore[reportUnknownVariableType]
+        if as_dict(e).get("monitored")  # pyright: ignore[reportUnknownArgumentType]
+    ]
+
+
+def test_request_in_both_languages(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    _two_instances(db, chaptarr)
+    quality_config.set_auto_download(db, True)
+
+    options = json_object(admin_client.get("/api/requests/options"))
+    assert options["languages"] == ["english", "german"]
+    assert options["quality_profiles"] == ["Audiobook", "High"]
+
+    response = admin_client.post(
+        f"/api/requests/{ASIN}",
+        params={"languages": ["english", "de"], "quality_profile": "High"},
+    )
+    assert response.status_code == 200, response.text
+
+    assert len(chaptarr.requests_to("/chaptarr/api/v1/book")) == 1
+    assert len(chaptarr.requests_to("/chaptarr-de/api/v1/book")) == 1
+    english, german = chaptarr.state["chaptarr_added"]
+    assert _monitored(english) == [f"az:{ASIN}"]
+    assert _monitored(german) == ["az:B00GERMAN"]
+    assert as_dict(german["author"])["audiobookQualityProfileId"] == 2
+
+    db.expire_all()
+    book = db.get(Audiobook, ASIN)
+    assert book is not None
+    assert book.fulfilled is True
+
+
+def test_request_without_choice_follows_edition_language(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    _two_instances(db, chaptarr)
+    lookup = as_dict(chaptarr.state["chaptarr_lookup"][0])
+    editions = lookup["editions"]
+    assert isinstance(editions, list)
+    as_dict(editions[0])["language"] = "deu"  # pyright: ignore[reportUnknownArgumentType]
+    quality_config.set_auto_download(db, True)
+
+    response = admin_client.post(f"/api/requests/{ASIN}")
+    assert response.status_code == 200, response.text
+    assert not chaptarr.requests_to("/chaptarr/api/v1/book")
+    assert len(chaptarr.requests_to("/chaptarr-de/api/v1/book")) == 1
+    assert _monitored(chaptarr.state["chaptarr_added"][0]) == [f"az:{ASIN}"]
+
+
+def test_request_language_without_edition_or_instance(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    _two_instances(db, chaptarr)
+    quality_config.set_auto_download(db, True)
+
+    response = admin_client.post(
+        f"/api/requests/{ASIN}", params={"languages": ["french"]}
+    )
+    assert response.status_code == 400
+
+    # the work has no German audiobook edition: English is still added
+    lookup = as_dict(chaptarr.state["chaptarr_lookup"][0])
+    lookup["editions"] = [
+        {"foreignEditionId": f"az:{ASIN}", "asin": ASIN, "language": "eng"}
+    ]
+    response = admin_client.post(
+        f"/api/requests/{ASIN}", params={"languages": ["english,german"]}
+    )
+    assert response.status_code == 200, response.text
+    assert len(chaptarr.requests_to("/chaptarr/api/v1/book")) == 1
+    assert not chaptarr.requests_to("/chaptarr-de/api/v1/book")
+
+
+def test_request_menu_on_book_card(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    # one server and two profiles: the quality choice alone is offered
+    response = admin_client.post(f"/request/hx-options/{ASIN}", data={"region": "us"})
+    assert response.status_code == 200, response.text
+    assert 'name="quality_profile"' in response.text
+    assert 'name="languages"' not in response.text
+    assert chaptarr.state["chaptarr_added"] == []
+
+    _two_instances(db, chaptarr)
+    quality_config.set_auto_download(db, True)
+    response = admin_client.post(f"/request/hx-options/{ASIN}", data={"region": "us"})
+    assert 'name="languages"' in response.text
+    assert "english,german" in response.text
+
+    response = admin_client.post(
+        f"/request/hx-add/{ASIN}",
+        data={"region": "us", "languages": "german", "quality_profile": ""},
+    )
+    assert response.status_code == 200, response.text
+    assert 'name="languages"' not in response.text
+    assert not chaptarr.requests_to("/chaptarr/api/v1/book")
+    assert len(chaptarr.requests_to("/chaptarr-de/api/v1/book")) == 1

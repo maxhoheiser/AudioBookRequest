@@ -293,7 +293,9 @@ def install_chaptarr(mock: MockServer, prefix: str = "/chaptarr") -> None:
         )
 
     async def profiles(_: web.Request) -> web.Response:
-        return web.json_response([{"id": 1, "name": "Audiobook"}])
+        return web.json_response(
+            [{"id": 1, "name": "Audiobook"}, {"id": 2, "name": "High"}]
+        )
 
     mock.add("GET", f"{prefix}/api/v1/system/status", status)
     mock.add("GET", f"{prefix}/api/v1/book/lookup", lookup)

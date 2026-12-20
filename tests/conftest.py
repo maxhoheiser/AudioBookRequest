@@ -141,6 +141,7 @@ def mock_server() -> Iterator[mock_services.MockServer]:
     server = mock_services.MockServer()
     mock_services.install_prowlarr(server)
     mock_services.install_chaptarr(server)
+    mock_services.install_chaptarr(server, prefix="/chaptarr-de")
     mock_services.install_notifications(server)
     mock_services.install_audiobookshelf(server)
     mock_services.install_oidc(server)

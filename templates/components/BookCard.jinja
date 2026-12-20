@@ -3,6 +3,7 @@
     auto_start_download: bool,
     region: audible_region_type,
     user: DetailedUser,
+    request_options: RequestOptions | None = None,
 #}
 
 {% set book = book_with_requests.book %}
@@ -31,7 +32,7 @@
         {% endif %}
         <!-- Request Button -->
         <button class="absolute top-0 right-0 rounded-none rounded-bl-md btn-sm btn btn-square items-center justify-center flex {% if book.fulfilled or already_requested %}btn-ghost bg-success text-neutral/20{% else %}btn-info{% endif %}"
-                hx-post="{{ base_url }}/request/hx-add/{{ book.asin }}"
+                hx-post="{{ base_url }}/request/hx-options/{{ book.asin }}"
                 hx-vals='{"region": "{{ region }}"}'
                 hx-disabled-elt="this"
                 hx-target="closest .book-card"
@@ -54,6 +55,68 @@
                 {% endif %}
             {% endif %}
         </button>
+        {% if request_options and not (book.fulfilled or already_requested) %}
+            <!-- Language / quality choice (Chaptarr backend) -->
+            <form class="request-options absolute inset-0 bg-base-200/95 p-1.5 flex flex-col gap-1 text-xs overflow-y-auto"
+                  hx-post="{{ base_url }}/request/hx-add/{{ book.asin }}"
+                  hx-target="closest .book-card"
+                  hx-swap="outerHTML"
+                  hx-disabled-elt="find button[type=submit]">
+                <input type="hidden" name="region" value="{{ region }}" />
+                {% if request_options.languages | length > 1 %}
+                    <label class="font-semibold" for="languages-{{ book.asin }}">
+                        Language
+                    </label>
+                    <select id="languages-{{ book.asin }}"
+                            name="languages"
+                            class="select select-xs w-full">
+                        <option value="">
+                            As listed
+                        </option>
+                        {% for language in request_options.languages %}
+                            <option value="{{ language }}">
+                                {{ language | capitalize }}
+                            </option>
+                        {% endfor %}
+                        <option value="{{ request_options.languages | join(",") }}">
+                            {% if request_options.languages | length == 2 %}
+                                Both
+                            {% else %}
+                                All
+                            {% endif %}
+                        </option>
+                    </select>
+                {% endif %}
+                {% if request_options.quality_profiles | length > 1 %}
+                    <label class="font-semibold" for="quality-{{ book.asin }}">
+                        Quality
+                    </label>
+                    <select id="quality-{{ book.asin }}"
+                            name="quality_profile"
+                            class="select select-xs w-full">
+                        <option value="">
+                            Default
+                        </option>
+                        {% for profile in request_options.quality_profiles %}
+                            <option value="{{ profile }}">
+                                {{ profile }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                {% endif %}
+                <div class="flex gap-1 mt-auto">
+                    <button type="submit" class="btn btn-xs btn-info flex-1">
+                        Request
+                    </button>
+                    <button type="button"
+                            class="btn btn-xs btn-ghost"
+                            title="Cancel"
+                            onclick="this.closest('.request-options').remove()">
+                        ✕
+                    </button>
+                </div>
+            </form>
+        {% endif %}
     </div>
     <!-- Book Info -->
     {% if book.asin %}

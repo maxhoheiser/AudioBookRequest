@@ -23,6 +23,11 @@ from app.internal.audible.types import (
 from app.internal.audiobookshelf.client import background_abs_trigger_scan
 from app.internal.audiobookshelf.config import abs_config
 from app.internal.auth.authentication import AnyAuth, DetailedUser
+from app.internal.chaptarr.options import (
+    RequestOptions,
+    clean_languages,
+    get_request_options,
+)
 from app.internal.db_queries import get_wishlist_results
 from app.internal.download_backend import get_download_backend
 from app.internal.models import (
@@ -127,7 +132,23 @@ async def create_request(
         audible_region_type | None,
         Query(description="Audible region. Defaults to the configured region."),
     ] = None,
+    languages: Annotated[
+        list[str] | None,
+        Query(
+            description="Chaptarr backend: languages to fetch the book in, one per configured instance (see /api/requests/options). Default: the language of the requested edition."
+        ),
+    ] = None,
+    quality_profile: Annotated[
+        str | None,
+        Query(
+            description="Chaptarr backend: name of the quality profile to use. Default: the profile of Chaptarr's root folder."
+        ),
+    ] = None,
 ) -> AudiobookWithRequests:
+    try:
+        stored_languages = clean_languages(session, languages)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if region is None:
         region = get_region_from_settings()
     if audible_regions.get(region) is None:
@@ -159,7 +180,12 @@ async def create_request(
             AudiobookRequest.user_username == user.username,
         )
     ).first():
-        book_request = AudiobookRequest(asin=asin_or_uuid, user_username=user.username)
+        book_request = AudiobookRequest(
+            asin=asin_or_uuid,
+            user_username=user.username,
+            languages=stored_languages,
+            quality_profile=(quality_profile or "").strip() or None,
+        )
         session.add(book_request)
         session.commit()
         logger.info(
@@ -196,6 +222,16 @@ async def create_request(
         requests=list(requests),
         username=user.username,
     )
+
+
+@router.get("/options", response_model=RequestOptions)
+async def request_options(
+    session: Annotated[Session, Depends(get_session)],
+    client_session: Annotated[ClientSession, Depends(get_connection)],
+    _: Annotated[DetailedUser, Security(AnyAuth())],
+) -> RequestOptions:
+    """Languages and quality profiles that can be chosen for a new request."""
+    return await get_request_options(session, client_session)
 
 
 @router.get("", response_model=list[AudiobookWishlistResult])
