@@ -74,17 +74,27 @@
                             As listed
                         </option>
                         {% for language in request_options.languages %}
-                            <option value="{{ language }}">
-                                {{ language | capitalize }}
-                            </option>
-                        {% endfor %}
-                        <option value="{{ request_options.languages | join(",") }}">
-                            {% if request_options.languages | length == 2 %}
-                                Both
+                            {% if language in request_options.unavailable %}
+                                <option disabled
+                                        title="{{ request_options.unavailable[language] }}">
+                                    {{ language | capitalize }}
+                                    ({{ request_options.unavailable[language] }})
+                                </option>
                             {% else %}
-                                All
+                                <option value="{{ language }}">
+                                    {{ language | capitalize }}
+                                </option>
                             {% endif %}
-                        </option>
+                        {% endfor %}
+                        {% if not request_options.unavailable %}
+                            <option value="{{ request_options.languages | join(",") }}">
+                                {% if request_options.languages | length == 2 %}
+                                    Both
+                                {% else %}
+                                    All
+                                {% endif %}
+                            </option>
+                        {% endif %}
                     </select>
                 {% endif %}
                 {% if request_options.quality_profiles | length > 1 %}

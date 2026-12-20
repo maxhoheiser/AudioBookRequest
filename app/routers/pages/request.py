@@ -74,7 +74,7 @@ async def request_options(
     """First click on the request button. With something to choose (several
     languages or quality profiles) the card comes back with the choice shown;
     otherwise the request is made at once."""
-    options: RequestOptions = await get_request_options(session, client_session)
+    options: RequestOptions = await get_request_options(session, client_session, asin)
     if not options.has_choice:
         return await add_request(
             asin=asin,

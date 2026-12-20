@@ -36,6 +36,8 @@ class ABSBook(BaseModel):
             name: str
 
         authors: list[_Author]
+        narrators: list[str] = []
+        asin: str | None = None
 
     metadata: _Metadata
 

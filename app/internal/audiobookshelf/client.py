@@ -290,6 +290,7 @@ async def abs_book_exists(
 
     norm_title = _normalize(book.title)
     norm_authors = {_normalize(a) for a in book.authors}
+    norm_narrators = {_normalize(n) for n in book.narrators}
 
     for it in candidates:
         # ABS search returns different shapes, try best-effort
@@ -298,6 +299,14 @@ async def abs_book_exists(
             logger.debug("ABS: search result missing title", item=it)
             continue
         authors = it.media.metadata.authors
+        item_asin = it.media.metadata.asin
+        if item_asin and book.asin and item_asin.upper() == book.asin.upper():
+            return True
+        # Same title and author but another narrator is another recording,
+        # typically the translation of a book that kept its original title.
+        item_narrators = {_normalize(n) for n in it.media.metadata.narrators}
+        if norm_narrators and item_narrators and not (norm_narrators & item_narrators):
+            continue
         if _normalize(title) == norm_title and (
             not norm_authors or any(_normalize(a.name) in norm_authors for a in authors)
         ):

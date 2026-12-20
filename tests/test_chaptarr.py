@@ -446,3 +446,24 @@ def test_request_menu_on_book_card(
     assert 'name="languages"' not in response.text
     assert not chaptarr.requests_to("/chaptarr/api/v1/book")
     assert len(chaptarr.requests_to("/chaptarr-de/api/v1/book")) == 1
+
+
+def test_menu_marks_languages_without_edition(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    _two_instances(db, chaptarr)
+    lookup = as_dict(chaptarr.state["chaptarr_lookup"][0])
+    lookup["editions"] = [
+        {"foreignEditionId": f"az:{ASIN}", "asin": ASIN, "language": "eng"}
+    ]
+    options = json_object(
+        admin_client.get("/api/requests/options", params={"asin": ASIN})
+    )
+    assert options["unavailable"] == {"german": "no audiobook edition known"}
+
+    response = admin_client.post(f"/request/hx-options/{ASIN}", data={"region": "us"})
+    assert "German\n" in response.text or "German" in response.text
+    assert "no audiobook edition known" in response.text
+    assert "english,german" not in response.text

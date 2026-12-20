@@ -229,9 +229,13 @@ async def request_options(
     session: Annotated[Session, Depends(get_session)],
     client_session: Annotated[ClientSession, Depends(get_connection)],
     _: Annotated[DetailedUser, Security(AnyAuth())],
+    asin: Annotated[
+        str | None,
+        Query(description="Also check which languages this book exists in."),
+    ] = None,
 ) -> RequestOptions:
     """Languages and quality profiles that can be chosen for a new request."""
-    return await get_request_options(session, client_session)
+    return await get_request_options(session, client_session, asin)
 
 
 @router.get("", response_model=list[AudiobookWishlistResult])

@@ -1,3 +1,4 @@
+import asyncio
 import posixpath
 from typing import ClassVar
 
@@ -158,6 +159,29 @@ async def chaptarr_quality_profiles(
     return names
 
 
+async def chaptarr_language_problems(
+    session: Session, client_session: ClientSession, asin: str
+) -> dict[str, str]:
+    """For a book, the languages it cannot be requested in, with the reason."""
+
+    async def check(instance: ChaptarrInstance) -> str | None:
+        try:
+            book = await _lookup_book(instance, client_session, asin, retries=0)
+        except ChaptarrError as e:
+            if e.status == 202:
+                return "metadata not ready, try again in a minute"
+            return "not found in Chaptarr"
+        except Exception:
+            return "Chaptarr not reachable"
+        if not _select_edition(book, asin, instance.language):
+            return "no audiobook edition known"
+        return None
+
+    instances = chaptarr_config.get_instances(session)
+    results = await asyncio.gather(*[check(i) for i in instances])
+    return {i.language: r for i, r in zip(instances, results, strict=True) if r}
+
+
 def _is_audiobook_profile(profile: _ChaptarrProfile) -> bool:
     # Chaptarr tags profiles with "audiobook" / "ebook"; Readarr has no tag.
     return profile.profileType in (None, "audiobook", 1)
@@ -269,7 +293,29 @@ async def _first_profile_id(
     return profiles[0].id if profiles else None
 
 
+# Chaptarr answers 202 / 503 "not ready" while its metadata server resolves
+# an ASIN it has not seen before; that usually takes some seconds.
+_LOOKUP_RETRIES = 5
+_LOOKUP_RETRY_SECONDS = 6.0
+
+
 async def _lookup_book(
+    instance: ChaptarrInstance,
+    client_session: ClientSession,
+    asin: str,
+    retries: int = _LOOKUP_RETRIES,
+) -> ChaptarrBook:
+    for attempt in range(retries + 1):
+        try:
+            return await _lookup_book_once(instance, client_session, asin)
+        except ChaptarrError as e:
+            if e.status != 202 or attempt == retries:
+                raise
+            await asyncio.sleep(_LOOKUP_RETRY_SECONDS)
+    raise ChaptarrError("Chaptarr lookup failed")
+
+
+async def _lookup_book_once(
     instance: ChaptarrInstance, client_session: ClientSession, asin: str
 ) -> ChaptarrBook:
     async with client_session.get(
@@ -277,7 +323,9 @@ async def _lookup_book(
         headers=_headers(instance),
         params={"term": f"az:{asin}", "mediaType": "audiobook"},
     ) as response:
-        if response.status == 202:
+        if response.status == 202 or (
+            response.status == 503 and "not ready" in (await response.text())
+        ):
             raise ChaptarrError(
                 "Chaptarr is still resolving this book, try again later", 202
             )

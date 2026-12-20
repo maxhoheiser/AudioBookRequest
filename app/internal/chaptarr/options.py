@@ -2,7 +2,10 @@ from aiohttp import ClientSession
 from pydantic import BaseModel
 from sqlmodel import Session
 
-from app.internal.chaptarr.client import chaptarr_quality_profiles
+from app.internal.chaptarr.client import (
+    chaptarr_language_problems,
+    chaptarr_quality_profiles,
+)
 from app.internal.chaptarr.config import chaptarr_config, normalize_language
 from app.internal.download_backend import get_download_backend
 
@@ -12,6 +15,12 @@ class RequestOptions(BaseModel):
 
     languages: list[str] = []
     quality_profiles: list[str] = []
+    # language -> why this book cannot be requested in it
+    unavailable: dict[str, str] = {}
+
+    @property
+    def available_languages(self) -> list[str]:
+        return [lang for lang in self.languages if lang not in self.unavailable]
 
     @property
     def has_choice(self) -> bool:
@@ -19,13 +28,20 @@ class RequestOptions(BaseModel):
 
 
 async def get_request_options(
-    session: Session, client_session: ClientSession
+    session: Session, client_session: ClientSession, asin: str | None = None
 ) -> RequestOptions:
+    """With an ASIN the languages are also checked against Chaptarr's
+    metadata for that book (one lookup per instance)."""
     if get_download_backend(session) != "chaptarr":
         return RequestOptions()
+    languages = [i.language for i in chaptarr_config.get_instances(session)]
+    unavailable: dict[str, str] = {}
+    if asin and len(languages) > 1:
+        unavailable = await chaptarr_language_problems(session, client_session, asin)
     return RequestOptions(
-        languages=[i.language for i in chaptarr_config.get_instances(session)],
+        languages=languages,
         quality_profiles=await chaptarr_quality_profiles(session, client_session),
+        unavailable=unavailable,
     )
 
 
