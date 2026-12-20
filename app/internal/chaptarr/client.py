@@ -5,7 +5,7 @@ from aiohttp import ClientResponse, ClientSession
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlmodel import Session
 
-from app.internal.chaptarr.config import chaptarr_config
+from app.internal.chaptarr.config import chaptarr_config, normalize_language
 from app.internal.models import Audiobook, EventEnum
 from app.internal.notifications import send_all_notifications
 from app.util.connection import USER_AGENT
@@ -38,6 +38,12 @@ class ChaptarrAuthor(_ChaptarrModel):
     audiobookMetadataProfileId: int | None = None
 
 
+class ChaptarrEdition(_ChaptarrModel):
+    asin: str | None = None
+    asins: list[str] | None = None
+    language: str | None = None
+
+
 class ChaptarrBook(_ChaptarrModel):
     id: int = 0
     title: str | None = None
@@ -49,6 +55,7 @@ class ChaptarrBook(_ChaptarrModel):
     monitored: bool = False
     audiobookMonitored: bool | None = None
     author: ChaptarrAuthor | None = None
+    editions: list[ChaptarrEdition] | None = None
     addOptions: dict[str, object] | None = None
 
 
@@ -99,8 +106,22 @@ async def chaptarr_connected(session: Session, client_session: ClientSession) ->
         return False
 
 
+def _book_language(book: ChaptarrBook, asin: str) -> str | None:
+    """Language of the requested edition, as a normalized name ("german")."""
+    editions = book.editions or []
+    wanted = asin.upper()
+    for edition in editions:
+        asins = {a.upper() for a in [edition.asin, *(edition.asins or [])] if a}
+        if wanted in asins and edition.language:
+            return normalize_language(edition.language)
+    languages = {normalize_language(e.language) for e in editions if e.language}
+    if len(languages) == 1:
+        return languages.pop()
+    return None
+
+
 async def _get_root_folder(
-    session: Session, client_session: ClientSession
+    session: Session, client_session: ClientSession, language: str | None = None
 ) -> ChaptarrRootFolder:
     url = posixpath.join(_base_url(session), "api/v1/rootfolder")
     async with client_session.get(
@@ -118,6 +139,17 @@ async def _get_root_folder(
         raise ChaptarrError(
             "Chaptarr has no audiobook root folder; add one in Chaptarr first"
         )
+    if language:
+        wanted_path = chaptarr_config.get_language_folders(session).get(language)
+        if wanted_path:
+            for folder in folders:
+                if folder.path.rstrip("/") == wanted_path.rstrip("/"):
+                    return folder
+            logger.warning(
+                "Chaptarr: language folder is not an audiobook root folder, using the default",
+                language=language,
+                path=wanted_path,
+            )
     for folder in folders:
         if folder.isEffectiveDefaultAudiobook:
             return folder
@@ -175,7 +207,9 @@ async def _lookup_book(
 async def _add_book_by_asin(
     session: Session, client_session: ClientSession, asin: str
 ) -> None:
-    root_folder = await _get_root_folder(session, client_session)
+    book = await _lookup_book(session, client_session, asin)
+    language = _book_language(book, asin)
+    root_folder = await _get_root_folder(session, client_session, language)
 
     quality_profile_id = (
         root_folder.audiobookQualityProfileId
@@ -188,7 +222,6 @@ async def _add_book_by_asin(
         await _first_profile_id(session, client_session, "metadataprofile")
     )
 
-    book = await _lookup_book(session, client_session, asin)
     author = book.author or ChaptarrAuthor()
     author.monitored = True
     author.audiobookMonitored = True
@@ -210,7 +243,13 @@ async def _add_book_by_asin(
         json=book.model_dump(mode="json", exclude_none=True),
     ) as response:
         if response.ok or response.status == 202:
-            logger.info("Chaptarr: book added", asin=asin, status=response.status)
+            logger.info(
+                "Chaptarr: book added",
+                asin=asin,
+                status=response.status,
+                language=language,
+                root_folder=root_folder.path,
+            )
             return
         raise ChaptarrError(
             await _error_message(response, response.status), response.status

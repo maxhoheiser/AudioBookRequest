@@ -19,6 +19,7 @@ class ChaptarrSettings(BaseModel):
     base_url: str
     api_key: str
     connected: bool
+    language_folders: dict[str, str] = {}
 
 
 @router.get("", response_model=ChaptarrSettings)
@@ -31,6 +32,7 @@ async def read_chaptarr(
         base_url=chaptarr_config.get_base_url(session) or "",
         api_key=chaptarr_config.get_api_key(session) or "",
         connected=await chaptarr_connected(session, client_session),
+        language_folders=chaptarr_config.get_language_folders(session),
     )
 
 
@@ -59,4 +61,22 @@ def update_chaptarr_api_key(
     _: Annotated[DetailedUser, Security(AnyAuth(GroupEnum.admin))],
 ):
     chaptarr_config.set_api_key(session, body.api_key)
+    return Response(status_code=204)
+
+
+class UpdateLanguageFolders(BaseModel):
+    """Book language (name or ISO code, e.g. "german" / "deu") to the Chaptarr
+    audiobook root folder its requests are added to. Languages that are not
+    listed use Chaptarr's default audiobook root folder."""
+
+    language_folders: dict[str, str]
+
+
+@router.put("/language-folders", status_code=204)
+def update_chaptarr_language_folders(
+    body: UpdateLanguageFolders,
+    session: Annotated[Session, Depends(get_session)],
+    _: Annotated[DetailedUser, Security(AnyAuth(GroupEnum.admin))],
+):
+    chaptarr_config.set_language_folders(session, body.language_folders)
     return Response(status_code=204)

@@ -247,3 +247,61 @@ async def test_background_chaptarr_failure_is_logged_not_raised(
     book = db.get(Audiobook, ASIN)
     assert book is not None
     assert book.fulfilled is False
+
+
+def _german_lookup(chaptarr: mock_services.MockServer) -> None:
+    lookup = as_dict(chaptarr.state["chaptarr_lookup"][0])
+    lookup["editions"] = [
+        {"foreignEditionId": "az:B00OTHER", "asin": "B00OTHER", "language": "eng"},
+        {"foreignEditionId": f"az:{ASIN}", "asins": [ASIN], "language": "deu"},
+    ]
+
+
+def test_language_folder_routes_request(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    _german_lookup(chaptarr)
+    quality_config.set_auto_download(db, True)
+    response = admin_client.put(
+        "/api/settings/chaptarr/language-folders",
+        json={"language_folders": {"DE": "/audiobooks_de/"}},
+    )
+    assert response.status_code == 204
+    settings = json_object(admin_client.get("/api/settings/chaptarr"))
+    assert settings["language_folders"] == {"german": "/audiobooks_de/"}
+
+    response = admin_client.post(f"/api/requests/{ASIN}/auto-download")
+    assert response.status_code == 204
+
+    author = as_dict(chaptarr.state["chaptarr_added"][0]["author"])
+    assert author["audiobookRootFolderPath"] == "/audiobooks_de"
+    assert author["audiobookQualityProfileId"] == 2
+
+
+def test_language_without_folder_uses_default(
+    admin_client: TestClient,
+    chaptarr: mock_services.MockServer,
+    db: Session,
+) -> None:
+    _german_lookup(chaptarr)
+    quality_config.set_auto_download(db, True)
+    # a mapping for another language, and one to a folder Chaptarr does not have
+    chaptarr_config.set_language_folders(db, {"french": "/audiobooks_fr"})
+    response = admin_client.post(f"/api/requests/{ASIN}/auto-download")
+    assert response.status_code == 204
+    author = as_dict(chaptarr.state["chaptarr_added"][0]["author"])
+    assert author["audiobookRootFolderPath"] == "/audiobooks"
+
+    chaptarr.state["chaptarr_added"].clear()
+    book = db.get(Audiobook, ASIN)
+    assert book is not None
+    book.fulfilled = False
+    db.add(book)
+    db.commit()
+    chaptarr_config.set_language_folders(db, {"german": "/does/not/exist"})
+    response = admin_client.post(f"/api/requests/{ASIN}/auto-download")
+    assert response.status_code == 204
+    author = as_dict(chaptarr.state["chaptarr_added"][0]["author"])
+    assert author["audiobookRootFolderPath"] == "/audiobooks"

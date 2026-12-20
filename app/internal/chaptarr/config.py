@@ -1,3 +1,4 @@
+import json
 from typing import Literal
 
 from sqlmodel import Session
@@ -9,7 +10,39 @@ class ChaptarrMisconfigured(ValueError):
     pass
 
 
-ChaptarrConfigKey = Literal["chaptarr_base_url", "chaptarr_api_key"]
+ChaptarrConfigKey = Literal[
+    "chaptarr_base_url", "chaptarr_api_key", "chaptarr_language_folders"
+]
+
+# Chaptarr reports edition languages as ISO 639-2 codes ("deu"), Audible as
+# names ("german"). Both spellings are folded onto one key.
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "en": "english",
+    "eng": "english",
+    "de": "german",
+    "deu": "german",
+    "ger": "german",
+    "deutsch": "german",
+    "fr": "french",
+    "fra": "french",
+    "fre": "french",
+    "es": "spanish",
+    "spa": "spanish",
+    "it": "italian",
+    "ita": "italian",
+    "nl": "dutch",
+    "nld": "dutch",
+    "dut": "dutch",
+    "ja": "japanese",
+    "jpn": "japanese",
+    "pt": "portuguese",
+    "por": "portuguese",
+}
+
+
+def normalize_language(language: str) -> str:
+    key = language.strip().lower()
+    return _LANGUAGE_ALIASES.get(key, key)
 
 
 class ChaptarrConfig(StringConfigCache[ChaptarrConfigKey]):
@@ -39,6 +72,31 @@ class ChaptarrConfig(StringConfigCache[ChaptarrConfigKey]):
 
     def set_api_key(self, session: Session, api_key: str):
         self.set(session, "chaptarr_api_key", api_key)
+
+    def get_language_folders(self, session: Session) -> dict[str, str]:
+        """Maps a (normalized) book language to a Chaptarr root folder path."""
+        raw = self.get(session, "chaptarr_language_folders")
+        if not raw:
+            return {}
+        try:
+            value: object = json.loads(raw)  # pyright: ignore[reportAny]
+        except ValueError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        folders: dict[str, str] = {}
+        for language, path in value.items():  # pyright: ignore[reportUnknownVariableType]
+            if isinstance(language, str) and isinstance(path, str) and path.strip():
+                folders[normalize_language(language)] = path.strip()
+        return folders
+
+    def set_language_folders(self, session: Session, folders: dict[str, str]):
+        cleaned = {
+            normalize_language(language): path.strip()
+            for language, path in folders.items()
+            if language.strip() and path.strip()
+        }
+        self.set(session, "chaptarr_language_folders", json.dumps(cleaned))
 
 
 chaptarr_config = ChaptarrConfig()

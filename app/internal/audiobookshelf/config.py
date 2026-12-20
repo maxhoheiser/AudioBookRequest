@@ -13,6 +13,7 @@ ABSConfigKey = Literal[
     "abs_base_url",
     "abs_api_token",
     "abs_library_id",
+    "abs_extra_library_ids",
     "abs_check_downloaded",
 ]
 
@@ -58,6 +59,23 @@ class ABSConfig(StringConfigCache[ABSConfigKey]):
 
     def set_library_id(self, session: Session, library_id: str):
         self.set(session, "abs_library_id", library_id)
+
+    def get_extra_library_ids(self, session: Session) -> list[str]:
+        raw = self.get(session, "abs_extra_library_ids") or ""
+        return [lib_id.strip() for lib_id in raw.split(",") if lib_id.strip()]
+
+    def set_extra_library_ids(self, session: Session, library_ids: list[str]):
+        cleaned = [lib_id.strip() for lib_id in library_ids if lib_id.strip()]
+        self.set(session, "abs_extra_library_ids", ",".join(cleaned))
+
+    def get_all_library_ids(self, session: Session) -> list[str]:
+        """The main library first, then the extra ones, without duplicates."""
+        ids: list[str] = []
+        main = self.get_library_id(session)
+        for lib_id in [main, *self.get_extra_library_ids(session)]:
+            if lib_id and lib_id not in ids:
+                ids.append(lib_id)
+        return ids
 
     def get_check_downloaded(self, session: Session) -> bool:
         return bool(self.get_bool(session, "abs_check_downloaded") or False)

@@ -26,6 +26,7 @@ class ABSResponse(BaseModel):
     abs_base_url: str
     abs_api_token: str
     abs_library_id: str
+    abs_extra_library_ids: list[str] = []
     abs_check_downloaded: bool
     abs_libraries: list[ABSLibrary]
 
@@ -49,6 +50,7 @@ async def read_abs(
         abs_base_url=base_url,
         abs_api_token=api_token,
         abs_library_id=library_id,
+        abs_extra_library_ids=abs_config.get_extra_library_ids(session),
         abs_check_downloaded=check_downloaded,
         abs_libraries=libraries,
     )
@@ -111,6 +113,24 @@ async def update_abs_library(
     _ = admin_user
     body = await model_from_request(request, UpdateABSLibrary)
     abs_config.set_library_id(session, body.library_id)
+    return Response(status_code=204)
+
+
+class UpdateABSExtraLibraries(BaseModel):
+    """Further libraries that are searched, next to the main one, when checking
+    whether a book already exists, and that are scanned along with it."""
+
+    library_ids: list[str]
+
+
+@router.put("/extra-libraries", status_code=204)
+def update_abs_extra_libraries(
+    body: UpdateABSExtraLibraries,
+    session: Annotated[Session, Depends(get_session)],
+    admin_user: Annotated[DetailedUser, Security(AnyAuth(GroupEnum.admin))],
+):
+    _ = admin_user
+    abs_config.set_extra_library_ids(session, body.library_ids)
     return Response(status_code=204)
 
 

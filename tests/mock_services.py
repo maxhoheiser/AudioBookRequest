@@ -280,7 +280,15 @@ def install_chaptarr(mock: MockServer, prefix: str = "/chaptarr") -> None:
                     "isEffectiveDefaultAudiobook": True,
                     "audiobookQualityProfileId": 1,
                     "audiobookMetadataProfileId": 1,
-                }
+                },
+                {
+                    "id": 2,
+                    "path": "/audiobooks_de",
+                    "folderType": 1,
+                    "isEffectiveDefaultAudiobook": False,
+                    "audiobookQualityProfileId": 2,
+                    "audiobookMetadataProfileId": 1,
+                },
             ]
         )
 

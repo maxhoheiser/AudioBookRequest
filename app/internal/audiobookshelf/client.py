@@ -58,18 +58,23 @@ async def abs_get_libraries(
 
 async def abs_trigger_scan(session: Session, client_session: ClientSession) -> bool:
     base_url = abs_config.get_base_url(session)
-    lib_id = abs_config.get_library_id(session)
-    if not base_url or not lib_id:
+    lib_ids = abs_config.get_all_library_ids(session)
+    if not base_url or not lib_ids:
         return False
-    url = posixpath.join(base_url, f"api/libraries/{lib_id}/scan")
-    logger.debug("ABS: triggering library scan", library_id=lib_id, url=url)
-    async with client_session.post(url, headers=_headers(session), json={}) as resp:
-        if not resp.ok:
-            logger.warning(
-                "ABS: failed to trigger scan", status=resp.status, reason=resp.reason
-            )
-            return False
-        return True
+    success = True
+    for lib_id in lib_ids:
+        url = posixpath.join(base_url, f"api/libraries/{lib_id}/scan")
+        logger.debug("ABS: triggering library scan", library_id=lib_id, url=url)
+        async with client_session.post(url, headers=_headers(session), json={}) as resp:
+            if not resp.ok:
+                logger.warning(
+                    "ABS: failed to trigger scan",
+                    library_id=lib_id,
+                    status=resp.status,
+                    reason=resp.reason,
+                )
+                success = False
+    return success
 
 
 async def background_abs_trigger_scan():
@@ -205,8 +210,21 @@ class _BookSearchResult(BaseModel):
 async def _abs_search(
     session: Session, client_session: ClientSession, query: str
 ) -> list[ABSBookItem]:
+    """Search the main library and all extra libraries."""
+    lib_ids = abs_config.get_all_library_ids(session)
+    results = await asyncio.gather(
+        *[
+            _abs_search_library(session, client_session, lib_id, query)
+            for lib_id in lib_ids
+        ]
+    )
+    return [item for library_items in results for item in library_items]
+
+
+async def _abs_search_library(
+    session: Session, client_session: ClientSession, lib_id: str, query: str
+) -> list[ABSBookItem]:
     base_url = abs_config.get_base_url(session)
-    lib_id = abs_config.get_library_id(session)
     if not base_url or not lib_id:
         return []
     url = posixpath.join(base_url, f"api/libraries/{lib_id}/search")
@@ -221,7 +239,7 @@ async def _abs_search(
                 return []
             data = _BookSearchResult.model_validate(await resp.json())
             if data.book is None:
-                logger.warning(
+                logger.debug(
                     "ABS: search returned no book results", query=query, lib_id=lib_id
                 )
                 return []
